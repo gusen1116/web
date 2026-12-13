@@ -36,4 +36,11 @@ if __name__ == '__main__':
     # Run the Flask development server. Bind to all interfaces so it is
     # reachable externally if needed. Note that in production a WSGI server
     # should be used instead of the built-in development server.
-    app.run(debug=True, host='0.0.0.0', port=4000)
+    # Keep LAN access and development reloads without exposing a web debugger.
+    app.run(
+        debug=False,
+        use_debugger=False,
+        use_reloader=app.config.get('FLASK_ENV') == 'development',
+        host='0.0.0.0',
+        port=4000,
+    )

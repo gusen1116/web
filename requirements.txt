@@ -4,11 +4,13 @@ Flask-Talisman
 Flask-WTF
 Flask-Assets
 Pillow
+piexif
 Markdown
+Pygments
 pillow-heif
 python-whois
 requests
 python-dotenv
 gunicorn
 jsmin
-bleach
+bleach[css]
