@@ -193,12 +193,13 @@ def _png_without_gps(source: Path, temporary: Path) -> bool:
     try:
         with Image.open(source) as image:
             exif = image.getexif()
-            gps_removed = GPS_IFD_TAG in exif and bool(exif.get_ifd(GPS_IFD_TAG))
+            gps_removed = (GPS_IFD_TAG in exif and bool(exif.get_ifd(GPS_IFD_TAG))) or _contains_gps_text(source)
             if not gps_removed:
                 shutil.copy2(source, temporary)
                 return False
 
-            del exif[GPS_IFD_TAG]
+            if GPS_IFD_TAG in exif:
+                del exif[GPS_IFD_TAG]
             save_options: dict[str, object] = {"format": "PNG", "exif": exif.tobytes()}
             if image.info.get("icc_profile"):
                 save_options["icc_profile"] = image.info["icc_profile"]
@@ -212,21 +213,22 @@ def _png_without_gps(source: Path, temporary: Path) -> bool:
         raise ImagePrivacyError(f"PNG GPS 정보를 제거할 수 없습니다: {source.name}") from exc
 
 
-def _heif_to_private_jpeg(source: Path, temporary: Path) -> bool:
-    """HEIF는 메타데이터만 수정할 수 없어 GPS 없는 JPEG로 정규화한다."""
+def _heif_to_private_jpeg(source: Path, temporary: Path, *, preserve_format: bool = False) -> bool:
+    """Re-encode HEIF without location metadata; public requests keep its format."""
     try:
         with Image.open(source) as image:
             exif = image.getexif()
-            gps_removed = GPS_IFD_TAG in exif and bool(exif.get_ifd(GPS_IFD_TAG))
+            gps_removed = (GPS_IFD_TAG in exif and bool(exif.get_ifd(GPS_IFD_TAG))) or _contains_gps_text(source)
             image = ImageOps.exif_transpose(image)
             exif = image.getexif()
             if GPS_IFD_TAG in exif:
                 del exif[GPS_IFD_TAG]
             if image.mode not in ("RGB", "L"):
                 image = image.convert("RGB")
-            image.save(
+            clean_image = Image.frombytes(image.mode, image.size, image.tobytes())
+            clean_image.save(
                 temporary,
-                format="JPEG",
+                format="HEIF" if preserve_format else "JPEG",
                 quality=95,
                 subsampling=0,
                 optimize=True,
@@ -244,12 +246,14 @@ def sanitize_image_gps(
     *,
     overwrite: bool = False,
     move_source: bool = False,
+    preserve_format: bool = False,
 ) -> ImagePrivacyResult:
     """GPS만 제거한 파일을 원자적으로 저장한다.
 
     JPEG와 WebP는 가능하면 압축된 이미지 데이터를 그대로 유지한다. XMP 위치
     정보가 있거나 piexif를 사용할 수 없으면 안전을 위해 재인코딩한다.
-    HEIF/HEIC는 포맷 제약 때문에 GPS 없는 JPEG로 변환한다.
+    HEIF/HEIC는 기본적으로 JPEG로 변환한다. preserve_format=True이면 원래
+    형식으로 저장하며, 원본 삭제는 move_source=True인 명시적 반입 작업에서만 한다.
     """
 
     source_path = Path(source).resolve()
@@ -258,7 +262,7 @@ def sanitize_image_gps(
 
     filename = _safe_filename(source_path.name)
     suffix = source_path.suffix.lower()
-    converted = suffix in {".heic", ".heif"}
+    converted = suffix in {".heic", ".heif"} and not preserve_format
     output_name = f"{Path(filename).stem}.jpg" if converted else filename
     destination_path = Path(destination).resolve() if destination else source_path
     if destination_path.is_dir():
@@ -272,8 +276,8 @@ def sanitize_image_gps(
 
     temporary = _temporary_path(destination_path)
     try:
-        if converted:
-            gps_removed = _heif_to_private_jpeg(source_path, temporary)
+        if suffix in {".heic", ".heif"}:
+            gps_removed = _heif_to_private_jpeg(source_path, temporary, preserve_format=preserve_format)
         elif suffix in {".jpg", ".jpeg", ".webp"}:
             gps_removed = _jpeg_or_webp_without_gps(source_path, temporary)
         elif suffix == ".png":
@@ -288,7 +292,7 @@ def sanitize_image_gps(
 
         shutil.copymode(source_path, temporary)
         os.replace(temporary, destination_path)
-        if (move_source or (converted and destination is None)) and not same_file and source_path.exists():
+        if move_source and not same_file and source_path.exists():
             source_path.unlink()
         return ImagePrivacyResult(source_path, destination_path, gps_removed, converted)
     except Exception:
@@ -315,7 +319,7 @@ def ensure_image_gps_private(path: str | Path) -> ImagePrivacyResult | None:
 
         gps_found = has_gps_metadata(image_path)
         if gps_found:
-            result = sanitize_image_gps(image_path, overwrite=True)
+            result = sanitize_image_gps(image_path, overwrite=True, preserve_format=True)
         else:
             result = ImagePrivacyResult(image_path, image_path, False, False)
 

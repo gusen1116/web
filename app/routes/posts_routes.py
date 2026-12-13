@@ -44,7 +44,7 @@ def validate_tag(tag: str) -> bool:
     """Return True if ``tag`` is a valid tag name."""
     if not tag or not isinstance(tag, str) or len(tag) > 50:
         return False
-    return bool(re.match(r'^[가-힣a-zA-Z0-9\s\-]+$', tag))
+    return bool(re.fullmatch(r'[가-힣a-zA-Z0-9\s_\-]+', tag))
 
 def validate_media_filename(filename: str, media_type: str) -> bool:
     """Validate a media filename for images, videos, or audio files."""

@@ -73,7 +73,7 @@ def create_app(config_name: str | None = None) -> Flask:
     # --- Generate CSP nonce on each request ---
     @app.before_request
     def generate_csp_nonce() -> None:
-        g.csp_nonce = secrets.token_urlsafe(16)
+        request.csp_nonce = secrets.token_urlsafe(16)
 
     @app.before_request
     def remove_gps_before_public_image_response() -> None:
@@ -84,9 +84,7 @@ def create_app(config_name: str | None = None) -> Flask:
         if request.endpoint == 'posts.serve_image':
             relative_path = os.path.join('images', 'posts', view_args.get('filename', ''))
         elif request.endpoint == 'static':
-            static_filename = view_args.get('filename', '')
-            if static_filename.startswith(('images/posts/', 'gallery_photos/')):
-                relative_path = static_filename
+            relative_path = view_args.get('filename', '')
 
         if not relative_path:
             return
@@ -98,6 +96,18 @@ def create_app(config_name: str | None = None) -> Flask:
                 abort(404)
         except ValueError:
             abort(404)
+        if request.endpoint == 'static':
+            # Classify normalized paths and symlink targets, not raw URL prefixes.
+            protected_roots = (
+                os.path.join(static_root, 'images', 'posts'),
+                os.path.join(static_root, 'gallery_photos'),
+            )
+            normalized_path = os.path.abspath(os.path.join(static_root, relative_path))
+            if not any(
+                os.path.commonpath((root, candidate)) == root
+                for root in protected_roots for candidate in (normalized_path, image_path)
+            ):
+                return
         if not os.path.isfile(image_path):
             return
 
@@ -133,6 +143,7 @@ def create_app(config_name: str | None = None) -> Flask:
         strict_transport_security=app.config.get('TALISMAN_HSTS_ENABLED', True),
         strict_transport_security_max_age=app.config.get('TALISMAN_HSTS_MAX_AGE', 31536000),
         content_security_policy=csp_config,
+        content_security_policy_nonce_in=['script-src'],
     )
 
     # --- Setup logging ---
@@ -221,7 +232,7 @@ def register_template_helpers(app: Flask) -> None:
 
     @app.context_processor
     def inject_csp_nonce():
-        return dict(csp_nonce=lambda: g.get('csp_nonce', ''))
+        return dict(csp_nonce=lambda: getattr(request, 'csp_nonce', ''))
 
     @app.context_processor
     def inject_csrf_token():

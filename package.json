@@ -9,7 +9,7 @@
     "sheets:list": "node sheets-cli.js list",
     "sheets:clear": "node sheets-cli.js clear",
     "sheets:delete-row": "node sheets-cli.js delete-row",
-    "test": "node --test tests/sheets-security.test.js"
+    "test": "node --test tests/*.test.js"
   },
   "dependencies": {
     "google-auth-library": "^10.3.0",

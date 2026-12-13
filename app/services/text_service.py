@@ -344,13 +344,13 @@ def _validate_file_path(file_path: Path) -> bool:
     try:
         abs_path = file_path.resolve()
         posts_dir = Path(current_app.config.get('POSTS_DIR')).resolve()
-        if not str(abs_path).startswith(str(posts_dir)):
+        if not abs_path.is_relative_to(posts_dir):
             current_app.logger.warning(f"경로 접근 위반 시도: {file_path}")
             return False
         dangerous_parts = {'..', '.', '~', '$'}
         if any(part in dangerous_parts for part in abs_path.parts): return False
         return True
-    except (OSError, ValueError): return False
+    except (OSError, ValueError, RuntimeError): return False
 
 def _read_file_safe(file_path: Path) -> str:
     encodings = ['utf-8', 'utf-8-sig', 'cp949', 'euc-kr', 'latin-1']
@@ -399,12 +399,6 @@ def get_all_text_posts(posts_dir: Optional[str] = None, tag: Optional[str] = Non
             try:
                 post = get_text_post(str(posts_dir), file_path.name)
                 if post:
-                    # 날짜 정보가 없는 경우 파일 수정 시간을 기본값으로 사용 (now() 대신)
-                    if post.date == post.created_at and post.date > datetime.now(): # 기본값 검증
-                         try:
-                             mtime = datetime.fromtimestamp(file_path.stat().st_mtime)
-                             post.date = mtime
-                         except: pass
                     posts.append(post)
             except Exception as e:
                 current_app.logger.error(f"포스트 로드 실패 {file_path.name}: {e}")
@@ -425,7 +419,9 @@ def get_text_post(posts_dir: Union[str, Path], filename: str) -> Optional[TextPo
             return None
         file_path = Path(posts_dir) / filename
         metadata, content = parse_text_file(file_path)
-        post = TextPost(filename=filename, content=content)
+        # Missing or invalid metadata must not make an old post "new" on each request.
+        fallback_date = datetime.fromtimestamp(file_path.stat().st_mtime)
+        post = TextPost(filename=filename, content=content, date=fallback_date, created_at=fallback_date)
         if metadata: post.update_from_metadata(metadata)
         return post
     except Exception as e:
@@ -779,7 +775,7 @@ def _process_markdown(content: str) -> str:
         return _process_content_fallback(content)
 
 def _sanitize_html_preserve_links(html_content: str) -> str:
-    if not BLEACH_AVAILABLE: return html_content
+    if not BLEACH_AVAILABLE: return str(escape(html_content))
     try:
         allowed_tags = current_app.config.get('ALLOWED_HTML_TAGS')
         allowed_attrs = current_app.config.get('ALLOWED_HTML_ATTRIBUTES')

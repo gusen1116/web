@@ -13,4 +13,4 @@ requests
 python-dotenv
 gunicorn
 jsmin
-bleach
+bleach[css]

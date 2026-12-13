@@ -320,15 +320,20 @@
 
     function delay(ms, signal) {
         return new Promise((resolve, reject) => {
-            const timer = window.setTimeout(resolve, ms);
-            signal.addEventListener('abort', () => {
+            const onAbort = () => {
                 window.clearTimeout(timer);
                 reject(new DOMException('측정이 취소되었습니다.', 'AbortError'));
-            }, { once: true });
+            };
+            const timer = window.setTimeout(() => {
+                signal.removeEventListener('abort', onAbort);
+                resolve();
+            }, ms);
+            if (signal.aborted) onAbort();
+            else signal.addEventListener('abort', onAbort, { once: true });
         });
     }
 
-    async function fetchWithTimeout(url, options, timeoutMs) {
+    async function fetchWithTimeout(url, options, timeoutMs, readResponse) {
         const timeoutController = new AbortController();
         const parentSignal = options.signal;
         const abortFromParent = () => timeoutController.abort(parentSignal.reason);
@@ -343,7 +348,9 @@
             timeoutController.abort();
         }, timeoutMs);
         try {
-            return await fetch(url, { ...options, signal: timeoutController.signal });
+            const response = await fetch(url, { ...options, signal: timeoutController.signal });
+            // Keep cancellation and the deadline active until the body is consumed.
+            return await readResponse(response);
         } catch (error) {
             if (timedOut) throw new Error('측정 서버 응답 시간이 초과되었습니다.');
             throw error;
@@ -361,13 +368,15 @@
     }
 
     async function checkHealth(signal) {
-        const response = await fetchWithTimeout(
+        const health = await fetchWithTimeout(
             endpoint(`/health?t=${cacheBuster()}`),
             { cache: 'no-store', signal },
-            8000
+            8000,
+            async response => {
+                await ensureOk(response, '서버 상태');
+                return response.json();
+            }
         );
-        await ensureOk(response, '서버 상태');
-        const health = await response.json();
         if (health.status && health.status !== 'ok') {
             throw new Error(`측정 서버 상태가 정상이 아닙니다: ${health.status}`);
         }
@@ -378,13 +387,15 @@
         const samples = [];
         for (let index = 0; index < attempts; index += 1) {
             const startedAt = performance.now();
-            const response = await fetchWithTimeout(
+            await fetchWithTimeout(
                 endpoint(`/speedtest/ping?t=${cacheBuster(index)}`),
                 { cache: 'no-store', signal },
-                5000
+                5000,
+                async response => {
+                    await ensureOk(response, 'Ping');
+                    return response.json();
+                }
             );
-            await ensureOk(response, 'Ping');
-            await response.json();
             samples.push(performance.now() - startedAt);
             elements.ping.textContent = samples[samples.length - 1].toFixed(1);
             setProgress(5 + ((index + 1) / attempts) * 15);
@@ -399,27 +410,33 @@
     async function downloadSample(sizeMb, signal, onProgress) {
         const expectedBytes = sizeMb * 1024 * 1024;
         const startedAt = performance.now();
-        const response = await fetchWithTimeout(
+        const receivedBytes = await fetchWithTimeout(
             endpoint(`/speedtest/download?size_mb=${sizeMb}&t=${cacheBuster()}`),
             { cache: 'no-store', signal },
-            120000
-        );
-        await ensureOk(response, '다운로드');
-
-        let receivedBytes = 0;
-        if (response.body && response.body.getReader) {
-            const reader = response.body.getReader();
-            while (true) {
-                const { done, value } = await reader.read();
-                if (done) break;
-                receivedBytes += value.byteLength;
-                onProgress(Math.min(receivedBytes / expectedBytes, 1));
+            120000,
+            async response => {
+                await ensureOk(response, '다운로드');
+                let bytes = 0;
+                if (response.body && response.body.getReader) {
+                    const reader = response.body.getReader();
+                    try {
+                        while (true) {
+                            const { done, value } = await reader.read();
+                            if (done) break;
+                            bytes += value.byteLength;
+                            onProgress(Math.min(bytes / expectedBytes, 1));
+                        }
+                    } finally {
+                        reader.releaseLock();
+                    }
+                } else {
+                    const data = await response.arrayBuffer();
+                    bytes = data.byteLength;
+                    onProgress(1);
+                }
+                return bytes;
             }
-        } else {
-            const data = await response.arrayBuffer();
-            receivedBytes = data.byteLength;
-            onProgress(1);
-        }
+        );
 
         return { bytes: receivedBytes, elapsedMs: performance.now() - startedAt };
     }
@@ -436,7 +453,7 @@
     async function uploadSample(sizeMb, signal) {
         const payload = createRandomPayload(sizeMb);
         const startedAt = performance.now();
-        const response = await fetchWithTimeout(
+        const result = await fetchWithTimeout(
             endpoint(`/speedtest/upload?t=${cacheBuster()}`),
             {
                 method: 'POST',
@@ -445,10 +462,12 @@
                 cache: 'no-store',
                 signal
             },
-            120000
+            120000,
+            async response => {
+                await ensureOk(response, '업로드');
+                return response.json();
+            }
         );
-        await ensureOk(response, '업로드');
-        const result = await response.json();
         const receivedBytes = Number(result.received_bytes);
         if (!Number.isFinite(receivedBytes) || receivedBytes <= 0) {
             throw new Error('업로드 API 응답에 received_bytes가 없습니다.');

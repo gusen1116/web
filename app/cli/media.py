@@ -66,7 +66,7 @@ def register_media_commands(app: Flask) -> None:
                     continue
                 checked += 1
                 try:
-                    result = sanitize_image_gps(source, overwrite=True)
+                    result = sanitize_image_gps(source, overwrite=True, preserve_format=True)
                 except ImagePrivacyError as exc:
                     raise click.ClickException(str(exc)) from exc
                 removed += int(result.gps_removed)

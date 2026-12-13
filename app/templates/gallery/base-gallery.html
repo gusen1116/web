@@ -20,7 +20,7 @@
   
   {% block extra_meta %}{% endblock %}
 
-  <script>
+  <script nonce="{{ csp_nonce() }}">
     (function() {
       const THEMES = [
         { name: 'light', className: '' },
@@ -68,8 +68,8 @@
   {% block content %}{% endblock %}
 
   {% block gallery_vendor_scripts %}
-  <script src="https://unpkg.com/imagesloaded@5/imagesloaded.pkgd.min.js" defer></script>
-  <script src="https://unpkg.com/masonry-layout@4/dist/masonry.pkgd.min.js" defer></script>
+  <script nonce="{{ csp_nonce() }}" src="https://unpkg.com/imagesloaded@5/imagesloaded.pkgd.min.js" defer></script>
+  <script nonce="{{ csp_nonce() }}" src="https://unpkg.com/masonry-layout@4/dist/masonry.pkgd.min.js" defer></script>
   {% endblock %}
   <script src="{{ url_for('static', filename='js/gallery.js', v=range(1000, 9999)|random) }}" defer></script>
   {% block scripts %}{% endblock %}

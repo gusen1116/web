@@ -1,4 +1,5 @@
 import socket
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -116,7 +117,29 @@ class GalleryPathTests(unittest.TestCase):
             result = gallery_service.process_photo_file('valid.png', str(self.gallery_dir))
 
         self.assertIsNotNone(result)
-        self.assertTrue((self.static_dir / 'gallery_thumbnails' / 'valid.jpg').is_file())
+        self.assertTrue((self.static_dir / 'gallery_thumbnails' / gallery_service._get_thumbnail_filename('valid.png')).is_file())
+
+    def test_replacement_refreshes_thumbnail_and_browser_cache_key(self):
+        path = self.gallery_dir / 'photo.png'
+        Image.new('RGB', (4, 4), 'red').save(path)
+        with self.app.test_request_context('/'):
+            first = gallery_service.process_photo_file(path.name, str(self.gallery_dir))
+            thumb = Path(gallery_service._get_thumbnail_path(path.name))
+            original = thumb.read_bytes()
+            old_mtime = path.stat().st_mtime
+            Image.new('RGB', (4, 4), 'blue').save(path)
+            os.utime(path, (old_mtime + 5, old_mtime + 5))
+            second = gallery_service.process_photo_file(path.name, str(self.gallery_dir))
+            self.assertNotEqual(thumb.read_bytes(), original)
+            self.assertNotEqual(first['thumbnail_url'], second['thumbnail_url'])
+
+    def test_different_extensions_do_not_share_a_thumbnail(self):
+        for name, color in [('photo.png', 'red'), ('photo.jpg', 'blue')]:
+            Image.new('RGB', (4, 4), color).save(self.gallery_dir / name)
+        with self.app.test_request_context('/'):
+            png = gallery_service.process_photo_file('photo.png', str(self.gallery_dir))
+            jpg = gallery_service.process_photo_file('photo.jpg', str(self.gallery_dir))
+        self.assertNotEqual(png['thumbnail_url'].split('?')[0], jpg['thumbnail_url'].split('?')[0])
 
     def test_gallery_route_rejects_encoded_traversal(self):
         self.app.register_blueprint(gallery_bp)

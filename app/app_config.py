@@ -1,6 +1,7 @@
 # app/app_config.py
 import os
 import sys
+from copy import deepcopy
 from datetime import timedelta
 from pathlib import Path
 
@@ -54,10 +55,7 @@ class Config:
     CSP = {
         "default-src": ["'self'"],
         "script-src": [
-            "'self'",
-            "'unsafe-inline'",
-            "https:",
-            "data:"
+            "'self'"
         ],
         "style-src": [
             "'self'",
@@ -198,7 +196,7 @@ class DevelopmentConfig(Config):
     TALISMAN_HSTS_ENABLED = False
     TALISMAN_FORCE_HTTPS = False
 
-    CSP = Config.CSP.copy()
+    CSP = deepcopy(Config.CSP)
     # 내부 IP의 HTTP 개발 서버에서도 정적 파일을 HTTP로 요청하도록 합니다.
     CSP.pop('upgrade-insecure-requests', None)
     CSP['connect-src'].extend(["http://0.0.0.0:4000", "http://test.wagusen.com"])

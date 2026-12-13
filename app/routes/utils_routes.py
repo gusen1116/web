@@ -12,10 +12,94 @@ import socket
 import ipaddress
 import concurrent.futures
 import json
+import threading
+import time
+from collections import deque
 from flask_wtf.csrf import validate_csrf
 
 # Create the blueprint
 utils_bp = Blueprint('utils_bp', __name__)
+
+MAX_SCAN_PORTS = 2000
+SCAN_WORKERS = 32
+
+
+class ScanGuard:
+    """Bound public scan traffic and simultaneous work within each app worker."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.requests = deque()
+        self.slots = threading.BoundedSemaphore(2)
+
+    def allow_request(self, peer):
+        now = time.monotonic()
+        with self.lock:
+            while self.requests and self.requests[0][0] <= now - 60:
+                self.requests.popleft()
+            if len(self.requests) >= 12 or sum(address == peer for _, address in self.requests) >= 4:
+                return False
+            self.requests.append((now, peer))
+            return True
+
+
+@utils_bp.record_once
+def register_scan_guard(state):
+    state.app.extensions['port_scan_guard'] = ScanGuard()
+
+
+def scan_busy_response():
+    response = jsonify({'error': '스캔 요청이 많습니다. 잠시 후 다시 시도해 주세요.'})
+    response.status_code = 429
+    response.headers['Retry-After'] = '60'
+    return response
+
+
+@utils_bp.before_request
+def limit_scan_requests():
+    if request.method == 'OPTIONS':
+        return
+    if request.endpoint in {'utils_bp.start_portscan', 'utils_bp.api_port_scan'}:
+        if not current_app.extensions['port_scan_guard'].allow_request(request.remote_addr):
+            return scan_busy_response()
+
+
+def validate_scan_ports(ports):
+    if not isinstance(ports, list) or not ports or len(ports) > MAX_SCAN_PORTS:
+        raise ValueError('포트는 1개 이상 2000개 이하로 지정해주세요.')
+    if any(type(port) is not int or not 1 <= port <= 65535 for port in ports):
+        raise ValueError('포트는 1부터 65535 사이의 정수여야 합니다.')
+    return sorted(set(ports))
+
+
+def acquire_scan_slot():
+    slots = current_app.extensions['port_scan_guard'].slots
+    if not slots.acquire(blocking=False):
+        return None
+    lock = threading.Lock()
+    released = False
+
+    def release():
+        nonlocal released
+        with lock:
+            if not released:
+                released = True
+                slots.release()
+    return release
+
+
+def iter_scan_results(target_ip, ports):
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=SCAN_WORKERS)
+    try:
+        futures = {executor.submit(scan_port, target_ip, port): port for port in ports}
+        for future in concurrent.futures.as_completed(futures):
+            try:
+                yield future.result()
+            except Exception:
+                yield {'port': futures[future], 'status': '스캔 실패', 'error': True}
+    finally:
+        # A disconnected stream must not continue all of its queued probes.
+        executor.shutdown(wait=True, cancel_futures=True)
 
 def is_valid_host(host: str) -> bool:
     """Return True if the given host is a valid hostname or IP address."""
@@ -73,10 +157,9 @@ def resolve_public_scan_target(host: str) -> str:
 def scan_port(host: str, port: int) -> dict:
     """Scan a single port and return its status."""
     try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(1)
-        result = sock.connect_ex((host, port))
-        sock.close()
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(1)
+            result = sock.connect_ex((host, port))
         if result == 0:
             return {'port': port, 'status': 'Open', 'error': False}
         else:
@@ -109,6 +192,8 @@ def start_portscan():
         return Response(json.dumps({'error': 'CSRF 검증 실패'}), status=403, mimetype='application/json')
     if request.is_json:
         data = request.get_json()
+        if not isinstance(data, dict):
+            return jsonify({'error': 'JSON 객체가 필요합니다.'}), 400
         host = data.get('host')
         ports_to_scan = data.get('ports', [])
         if isinstance(ports_to_scan, str):
@@ -127,48 +212,42 @@ def start_portscan():
             return Response(json.dumps({'error': f'유효하지 않은 포트 형식입니다: {e}'}), status=400, mimetype='application/json')
     if not host:
         return Response(json.dumps({'error': '유효하지 않거나 비어있는 호스트 이름/IP 주소입니다.'}), status=400, mimetype='application/json')
-    if not isinstance(ports_to_scan, list) or not all(isinstance(p, int) for p in ports_to_scan):
-        return Response(json.dumps({'error': '포트 목록은 정수형 배열이어야 합니다.'}), status=400, mimetype='application/json')
+    try:
+        ports_to_scan = validate_scan_ports(ports_to_scan)
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 400
+    release = acquire_scan_slot()
+    if release is None:
+        return scan_busy_response()
     try:
         target_ip = resolve_public_scan_target(host)
     except ValueError as exc:
-        return Response(json.dumps({'error': str(exc)}), status=400, mimetype='application/json')
-    if len(ports_to_scan) > 2000:
-        return Response(json.dumps({'error': '한 번에 스캔할 수 있는 최대 포트 수는 2000개입니다.'}), status=400, mimetype='application/json')
+        release()
+        return jsonify({'error': str(exc)}), 400
+    except Exception:
+        release()
+        raise
     def generate_results():
-        total_ports = len(ports_to_scan)
-        yield f"data: {json.dumps({'status': 'start', 'total': total_ports, 'host': host, 'ip': target_ip})}\n\n"
-        with concurrent.futures.ThreadPoolExecutor(max_workers=200) as executor:
-            future_to_port = {executor.submit(scan_port, target_ip, port): port for port in ports_to_scan}
-            scanned_count = 0
-            for future in concurrent.futures.as_completed(future_to_port):
-                try:
-                    data = future.result()
-                    scanned_count += 1
-                    data['progress'] = {
-                        'current': scanned_count,
-                        'total': total_ports,
-                        'percentage': round((scanned_count / total_ports) * 100, 1)
-                    }
-                    yield f"data: {json.dumps(data)}\n\n"
-                except Exception as e:
-                    port = future_to_port[future]
-                    scanned_count += 1
-                    error_data = {
-                        'port': port,
-                        'status': f'Error: {e}',
-                        'error': True,
-                        'progress': {
-                            'current': scanned_count,
-                            'total': total_ports,
-                            'percentage': round((scanned_count / total_ports) * 100, 1)
-                        }
-                    }
-                    yield f"data: {json.dumps(error_data)}\n\n"
-        yield f"data: {json.dumps({'status': 'finished', 'total_scanned': scanned_count})}\n\n"
+        iterator = None
+        try:
+            total_ports = len(ports_to_scan)
+            yield f"data: {json.dumps({'status': 'start', 'total': total_ports, 'host': host, 'ip': target_ip})}\n\n"
+            iterator = iter_scan_results(target_ip, ports_to_scan)
+            for scanned_count, data in enumerate(iterator, 1):
+                data['progress'] = {
+                    'current': scanned_count, 'total': total_ports,
+                    'percentage': round(scanned_count / total_ports * 100, 1),
+                }
+                yield f"data: {json.dumps(data)}\n\n"
+            yield f"data: {json.dumps({'status': 'finished', 'total_scanned': total_ports})}\n\n"
+        finally:
+            if iterator is not None:
+                iterator.close()
+            release()
     response = Response(stream_with_context(generate_results()), mimetype='text/event-stream')
     response.headers['Cache-Control'] = 'no-cache'
     response.headers['X-Accel-Buffering'] = 'no'
+    response.call_on_close(release)
     return response
 
 @utils_bp.route('/api/dns-lookup/<domain_name>')
@@ -193,6 +272,8 @@ def api_port_scan():
     """Perform a simple port scan via the API (non-streaming)."""
     host = request.args.get('host')
     ports_str = request.args.get('ports', '')
+    if len(ports_str) > 16000:
+        return jsonify({'error': '포트 목록이 너무 깁니다.'}), 400
     if not host:
         return jsonify({'error': '호스트를 지정해주세요.'}), 400
     ports_to_scan: list[int] = []
@@ -203,29 +284,32 @@ def api_port_scan():
                 start, end = map(int, port_part.split('-'))
                 if start > end:
                     start, end = end, start
-                if end - start > 2000:
+                if end - start + 1 > MAX_SCAN_PORTS or not 1 <= start <= end <= 65535:
                     return jsonify({'error': '포트 범위가 너무 큽니다. 최대 2000개까지 가능합니다.'}), 400
                 ports_to_scan.extend(range(start, end + 1))
             elif port_part:
                 ports_to_scan.append(int(port_part))
+            if len(ports_to_scan) > MAX_SCAN_PORTS:
+                return jsonify({'error': '최대 2000개까지 가능합니다.'}), 400
     except ValueError:
         return jsonify({'error': '잘못된 포트 형식입니다.'}), 400
-    ports_to_scan = sorted(list(set(ports_to_scan)))
-    if len(ports_to_scan) > 2000:
-        return jsonify({'error': '한 번에 스캔할 수 있는 최대 포트 수는 2000개입니다.'}), 400
-    if not ports_to_scan:
-        return jsonify({'error': '스캔할 포트를 지정해주세요.'}), 400
     try:
-        target_ip = resolve_public_scan_target(host)
+        ports_to_scan = validate_scan_ports(ports_to_scan)
     except ValueError as exc:
         return jsonify({'error': str(exc)}), 400
-    results = {'host': host, 'ip': target_ip, 'open': [], 'closed': [], 'errors': []}
-    for port in ports_to_scan[:100]:
-        result = scan_port(target_ip, port)
-        if result['error']:
-            results['errors'].append(port)
-        elif result['status'] == 'Open':
-            results['open'].append(port)
-        else:
-            results['closed'].append(port)
-    return jsonify(results)
+    release = acquire_scan_slot()
+    if release is None:
+        return scan_busy_response()
+    try:
+        target_ip = resolve_public_scan_target(host)
+        results = {'host': host, 'ip': target_ip, 'open': [], 'closed': [], 'errors': []}
+        for result in iter_scan_results(target_ip, ports_to_scan):
+            key = 'errors' if result['error'] else ('open' if result['status'] == 'Open' else 'closed')
+            results[key].append(result['port'])
+        for key in ('open', 'closed', 'errors'):
+            results[key].sort()
+        return jsonify(results)
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 400
+    finally:
+        release()

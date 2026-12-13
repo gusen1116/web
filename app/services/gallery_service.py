@@ -2,6 +2,8 @@
 import os
 import json
 import threading
+import hashlib
+import tempfile
 from pathlib import Path
 from PIL import Image, ImageOps, ImageFilter
 from PIL.ExifTags import TAGS
@@ -54,13 +56,20 @@ def _load_caches():
 
 def _save_photo_cache():
     path = _get_photo_cache_path()
+    temporary = None
     try:
-        with open(path, 'w', encoding='utf-8') as f:
-            json.dump(_photo_cache, f, ensure_ascii=False, indent=2)
+        with _cache_lock:
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=Path(path).parent, delete=False) as f:
+                temporary = Path(f.name)
+                json.dump(_photo_cache, f, ensure_ascii=False, indent=2)
+            os.replace(temporary, path)
         if os.path.exists(path):
             current_app.logger.info(f"[Gallery] 메타데이터 캐시 저장 완료 ({os.path.getsize(path)} bytes)")
     except Exception as e:
         current_app.logger.error(f"[Gallery] 메타데이터 캐시 저장 실패: {e}")
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 def is_safe_photo_filename(filename: str) -> bool:
     """Return whether *filename* identifies one top-level gallery image."""
@@ -91,7 +100,9 @@ def _get_thumbnail_filename(filename: str) -> str:
     if not is_safe_photo_filename(filename):
         raise ValueError('Unsafe gallery filename')
     base, _ = os.path.splitext(filename)
-    return f"{base}.jpg"
+    digest = hashlib.sha256(filename.encode('utf-8')).hexdigest()[:12]
+    # Include the source extension in the identity, while bounding path length.
+    return f"{base[:50]}-{digest}.jpg"
 
 def _get_thumbnail_path(filename: str) -> str:
     static_root = Path(current_app.static_folder).resolve()
@@ -108,6 +119,7 @@ def _get_thumbnail_path(filename: str) -> str:
 
 def _create_thumbnail(image_path: str, thumb_path: str) -> bool:
     """고화질 최적화 썸네일 생성"""
+    temporary = None
     try:
         with Image.open(image_path) as img:
             # 1. EXIF 회전 정보 반영
@@ -125,12 +137,19 @@ def _create_thumbnail(image_path: str, thumb_path: str) -> bool:
             img = img.filter(ImageFilter.SHARPEN)
             
             # 4. 고퀄리티 저장 (Progressive 적용으로 웹 로딩 최적화)
-            img.save(thumb_path, "JPEG", quality=90, optimize=True, progressive=True)
+            with tempfile.NamedTemporaryFile(dir=Path(thumb_path).parent, suffix='.jpg', delete=False) as f:
+                temporary = Path(f.name)
+            clean = Image.frombytes(img.mode, img.size, img.tobytes())
+            clean.save(temporary, "JPEG", quality=90, optimize=True, progressive=True)
+            os.replace(temporary, thumb_path)
             
         return True
     except Exception as e:
         current_app.logger.warning(f"[Gallery] 썸네일 생성 실패 ({image_path}): {e}")
         return False
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 def _get_exif_data(image_path: str) -> dict:
     try:
@@ -200,17 +219,20 @@ def process_photo_file(filename: str, photos_dir: str) -> dict | None:
     file_path = str(resolved_file_path)
 
     _load_caches()
-    mtime = int(os.path.getmtime(file_path))
-    cache_key = f"{filename}_{mtime}"
+    stat = resolved_file_path.stat()
+    identity = hashlib.sha256(file_path.encode('utf-8')).hexdigest()
+    version = f'{stat.st_mtime_ns}-{stat.st_ctime_ns}-{stat.st_size}'
+    cache_key = f'{identity}:{version}'
+    thumb_path = _get_thumbnail_path(filename)
     
-    if cache_key in _photo_cache:
+    if cache_key in _photo_cache and os.path.isfile(thumb_path):
         data = _photo_cache[cache_key].copy()
         data.pop('gps', None)
         return data
 
     current_app.logger.info(f"[Gallery] 캐시 미스 또는 정보 없음 - 재처리: {filename}")
-    thumb_path = _get_thumbnail_path(filename)
-    if not os.path.exists(thumb_path): _create_thumbnail(file_path, thumb_path)
+    if not _create_thumbnail(file_path, thumb_path):
+        return None
 
     exif_data = _get_exif_data(file_path)
     
@@ -239,8 +261,8 @@ def process_photo_file(filename: str, photos_dir: str) -> dict | None:
 
     photo_data = {
         'id': filename,
-        'url': url_for('static', filename=f'gallery_photos/{filename}'),
-        'thumbnail_url': url_for('static', filename=f'gallery_thumbnails/{_get_thumbnail_filename(filename)}'),
+        'url': url_for('static', filename=f'gallery_photos/{filename}', v=version),
+        'thumbnail_url': url_for('static', filename=f'gallery_thumbnails/{_get_thumbnail_filename(filename)}', v=version),
         'title': os.path.splitext(filename)[0].replace('_', ' ').replace('-', ' ').title(),
         'year': year_tag,
         'tags': [year_tag],
@@ -249,6 +271,8 @@ def process_photo_file(filename: str, photos_dir: str) -> dict | None:
     
     current_app.logger.debug(f"[Gallery] {filename} 파싱 결과: EXIF 키 {list(exif_low.keys())}")
     with _cache_lock:
+        for old_key in [key for key in _photo_cache if key.startswith(identity + ':')]:
+            del _photo_cache[old_key]
         _photo_cache[cache_key] = photo_data
     _save_photo_cache()
     
